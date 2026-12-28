@@ -125,6 +125,23 @@ type viterbiResult struct {
 	err   error
 }
 
+// reachableStates keeps only current candidates that can follow a state which
+// survived all preceding layers.
+func reachableStates(previous, current RoadPositions, routes lengths, reachable map[int]struct{}) map[int]struct{} {
+	result := make(map[int]struct{})
+	for _, from := range previous {
+		if _, ok := reachable[from.RoadPositionID]; !ok {
+			continue
+		}
+		for _, to := range current {
+			if route, ok := routes[[2]int{from.RoadPositionID, to.RoadPositionID}]; ok && route >= 0 {
+				result[to.RoadPositionID] = struct{}{}
+			}
+		}
+	}
+	return result
+}
+
 // unmatchedObs is for tracking unmatched GPS observations
 type unmatchedObs struct {
 	originalIdx int
@@ -260,6 +277,14 @@ func (matcher *MapMatcher) Run(gpsMeasurements []*GPSMeasurement, statesRadiusMe
 
 	// @todo: Consider to use ShortestPathOneToMany (need to deal with the order of writing data to to chRoutes and routeLengths)
 	//
+	// Keep only candidates reachable from the surviving predecessor set.
+	// A locally valid pair from an already dead predecessor must not keep a
+	// broken segment alive.
+	reachable := make(map[int]struct{}, len(layers[0]))
+	for _, state := range layers[0] {
+		reachable[state.RoadPositionID] = struct{}{}
+	}
+
 	// Break-point detection for sub-matches:
 	// For each consecutive pair of layers (i-1, i) we try to build a route between every candidate pair.
 	// If NO candidate pair produces a valid path, we treat layer i as a break point - the preceding part
@@ -270,8 +295,9 @@ func (matcher *MapMatcher) Run(gpsMeasurements []*GPSMeasurement, statesRadiusMe
 	for i := 1; i < len(layers); i++ {
 		prevStates := layers[i-1]
 		currentStates := layers[i]
-		anyValidRoute := false
+		currentReachable := make(map[int]struct{})
 		for m := range prevStates {
+			_, previousReachable := reachable[prevStates[m].RoadPositionID]
 			for n := range currentStates {
 				key := [2]int{prevStates[m].RoadPositionID, currentStates[n].RoadPositionID}
 				// Direct movement follows the directed polyline, including stops and bends.
@@ -279,7 +305,9 @@ func (matcher *MapMatcher) Run(gpsMeasurements []*GPSMeasurement, statesRadiusMe
 					routeDistMeters := currentStates[n].beforeProjection - prevStates[m].beforeProjection
 					chRoutes[key] = []int64{prevStates[m].GraphEdge.Source, prevStates[m].GraphEdge.Target}
 					currentRouteLengths.AddRouteLength(prevStates[m], currentStates[n], routeDistMeters)
-					anyValidRoute = true
+					if previousReachable {
+						currentReachable[currentStates[n].RoadPositionID] = struct{}{}
+					}
 					continue
 				}
 				// Backward movement on the same edge requires a route from its target to its source.
@@ -289,8 +317,8 @@ func (matcher *MapMatcher) Run(gpsMeasurements []*GPSMeasurement, statesRadiusMe
 				chRoutes[key] = finalPath
 				currentRouteLengths.AddRouteLength(prevStates[m], currentStates[n], routeDistMeters)
 				// Only a non-empty CH path counts for break-point detection
-				if len(finalPath) > 0 {
-					anyValidRoute = true
+				if previousReachable && len(finalPath) > 0 {
+					currentReachable[currentStates[n].RoadPositionID] = struct{}{}
 				}
 			}
 		}
@@ -298,7 +326,7 @@ func (matcher *MapMatcher) Run(gpsMeasurements []*GPSMeasurement, statesRadiusMe
 		// Break point (submatches): the entire M×N scan produced no valid route - the trace must be split here.
 		// Finalize the current sub-match [segmentStart .. i-1] and restart with fresh routeLengths at i.
 		// Each Segment later becomes an independent SubMatch in MatcherResult.SubMatches.
-		if !anyValidRoute {
+		if len(currentReachable) == 0 {
 			segments = append(segments, Segment{
 				start:        segmentStart,
 				end:          i - 1,
@@ -306,6 +334,12 @@ func (matcher *MapMatcher) Run(gpsMeasurements []*GPSMeasurement, statesRadiusMe
 			})
 			segmentStart = i
 			currentRouteLengths = make(lengths)
+			reachable = make(map[int]struct{}, len(currentStates))
+			for _, state := range currentStates {
+				reachable[state.RoadPositionID] = struct{}{}
+			}
+		} else {
+			reachable = currentReachable
 		}
 
 		// We can skip chaning routing vertices in very last candidates layer
